@@ -12,3 +12,8 @@ node_modules/
 .claude
 !templates/.ai/
 !templates/.ai/**
+
+# >>> ai-shadow-vault-versioning >>>
+# Managed by ai-vault init — do not edit between markers
+/docs/superpowers
+# <<< ai-shadow-vault-versioning <<<
