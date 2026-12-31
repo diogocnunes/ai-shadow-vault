@@ -1,313 +1,128 @@
 # AI Shadow Vault
 
-Mantém os ficheiros de adapter de IA fora do Git.
+[![CI](https://github.com/diogocnunes/ai-shadow-vault/actions/workflows/ci.yml/badge.svg)](https://github.com/diogocnunes/ai-shadow-vault/actions/workflows/ci.yml)
 
-O AI Shadow Vault é uma ferramenta shell-first para equipas e developers que querem `CLAUDE.md`, `AGENTS.md` e `GEMINI.md` disponíveis dentro de cada projeto sem transformar esses ficheiros em ruído no repositório.
+Mantém ficheiros privados de instruções para assistentes de programação fora do Git, ligados a todas as worktrees de um repositório sem aparecerem no `git status`.
 
-Entrega:
-- uma CLI limpa com `ai-vault`
-- um instalador inicial com identidade visual
-- adapters guardados fora do repositório
-- identidade estável entre worktrees Git
-- pastas `.ai/docs` e `.ai/plans` ligadas por symlink
-- exclusões Git locais sem tocar no `.gitignore`
+[English](README.md)
 
-Não tenta ser um sistema de memória, runtime de skills, gestor de tarefas ou framework de agentes.
+## Instalar
 
-## Preview
+Com Homebrew (macOS e Linux):
 
-![Installer do AI Shadow Vault](assets/images/carbon.png)
-
-## Porque Existe
-
-Muita gente quer instruções para IA perto do código, mas não quer commitar esses ficheiros em todos os projetos.
-
-O AI Shadow Vault resolve isso ao guardar os adapters num vault da máquina e ligá-los ao projeto apenas quando necessário.
-
-Resultado:
-- o repositório fica limpo
-- os adapters ficam reutilizáveis
-- a configuração mantém-se determinística
-- as worktrees partilham a mesma identidade de vault
-
-## Instalação
-
-O Homebrew é o canal principal.
-
-```bash
-brew tap <your-tap>
-brew install ai-vault
-ai-vault
+```sh
+brew install diogocnunes/tap/ai-vault
 ```
 
-## Primeira Execução
+Em alternativa, copie `bin/ai-vault` para uma pasta do seu `PATH`. Requer Bash 3.2+ e Git 2.31+.
 
-Corre:
+## Exemplo
 
-```bash
-ai-vault
-```
-
-Na primeira execução, o AI Shadow Vault abre um setup curto e interativo onde escolhes:
-- caminho base do vault
-- adapters por defeito
-- toggle de instruções RTK
-- toggle de instruções superpowers (quando o plugin é detetado)
-- toggle de instruções context-mode (quando o plugin é detetado)
-- toggle de instruções i-have-adhd (quando o plugin é detetado)
-
-A config global fica em:
-
-```text
-$XDG_CONFIG_HOME/ai-shadow-vault/config.json
-```
-
-Fallback:
-
-```text
-~/.config/ai-shadow-vault/config.json
-```
-
-O caminho base sugerido por defeito é:
-
-```text
-~/.ai-shadow-vault-data
-```
-
-Se existirem pastas sincronizadas compatíveis, também aparecem como opção.
-
-## Comandos Principais
-
-```bash
-ai-vault install
+```sh
+cd ~/code/my-app
 ai-vault init
-ai-vault update
 ```
-
-### `ai-vault install`
-
-Corre o wizard inicial ou atualiza a config global da máquina.
-
-### `ai-vault init`
-
-Liga o projeto atual ao vault configurado.
-
-Ele:
-- resolve a raiz do projeto
-- deriva uma identidade estável partilhada entre worktrees Git
-- gera os adapters selecionados
-- liga `.ai/docs` e `.ai/plans`
-- repara symlinks quando necessário
-- migra diretórios `.ai/docs` ou `.ai/plans` com confirmação
-- atualiza `.git/info/exclude` de forma idempotente
-
-### `ai-vault update`
-
-O comportamento depende da forma de instalação:
-- instalação Homebrew: informa para correr `brew upgrade ai-vault`
-- instalação source/git: atualiza o checkout a partir de `origin/main`
-- instalação empacotada sem git: informa para reinstalar a release mais recente
-
-## O Que É Criado
-
-Layout do vault externo:
 
 ```text
-<vault_base_path>/<project-slug>-<hash>/
-  AGENTS.md
-  CLAUDE.md
-  GEMINI.md
-  docs/
-    index.md
-    core/
-      autoload-policy.md
-      quick-start.md
-      common-mistakes.md
-      architecture-map.md
-    learnings/
-      generic/
-      laravel/
-      node/
-  plans/
+vault: /Users/me/.ai-shadow-vault-data/my-app-8d828758
+linked   AGENTS.md
+linked   CLAUDE.md
+linked   GEMINI.md
 ```
 
-Layout dentro do projeto:
+Escreva as instruções em `AGENTS.md`. `CLAUDE.md` e `GEMINI.md` apontam para o mesmo ficheiro, e uma edição numa worktree aparece nas outras.
+
+Crie uma segunda worktree e ligue-a ao mesmo cofre:
+
+```sh
+git worktree add ../my-app-login -b feat/login
+cd ../my-app-login
+ai-vault init
+```
 
 ```text
-.ai/
-  docs -> external/docs
-  plans -> external/plans
-
-AGENTS.md -> external/AGENTS.md
-CLAUDE.md -> external/CLAUDE.md
-GEMINI.md -> external/GEMINI.md
+vault: /Users/me/.ai-shadow-vault-data/my-app-8d828758
+linked   AGENTS.md
+linked   CLAUDE.md
+linked   GEMINI.md
 ```
 
-Só os adapters ativos na config global são gerados e ligados.
-O `AGENTS.md` é gerado como entrypoint canónico; `CLAUDE.md` e `GEMINI.md` ficam como adapters finos por provider.
+O Git não mostra alterações em nenhuma das worktrees:
 
-## Identidade Estável do Projeto
-
-Os caminhos do vault são estáveis entre worktrees Git.
-
-Raiz de identidade:
-- projeto Git: raiz comum do repositório
-- projeto sem Git: `realpath(project root)`
-
-Hash:
-- `sha1(realpath(identity-root))`
-- primeiros 8 caracteres hexadecimais
-
-Formato final:
-
-```text
-<slug>-<hash>
+```sh
+git status --short
+# (sem saída)
 ```
 
-## Geração dos Adapters
+## Comandos
 
-Adapters suportados:
-- `CLAUDE.md`
-- `AGENTS.md`
-- `GEMINI.md`
+- `ai-vault init [NAME...]`: liga a worktree atual ao cofre do repositório. Sem nomes, reutiliza os nomes já ligados ou geridos para o repositório, ou usa `AGENTS.md`, `CLAUDE.md` e `GEMINI.md` por omissão.
+- `ai-vault status`: mostra o caminho do cofre e o estado de cada nome: `linked`, `missing`, `visible` ou `skipped`. Se não houver nomes para mostrar, escreve `not linked`. Não altera nada.
+- `ai-vault unlink`: remove os links desta worktree para o cofre. A regra no exclude fica enquanto outra worktree tiver um link com o mesmo nome. Nunca apaga ficheiros do cofre.
 
-Todos os adapters são renderizados a partir do mesmo modelo interno de instruções para manter tudo alinhado e sem drift.
+Nomes suportados (sempre por esta ordem): `AGENTS.md`, `CLAUDE.md`, `CLAUDE.local.md`, `GEMINI.md`. Dentro do cofre, `CLAUDE.md` e `GEMINI.md` são criados como links relativos para `AGENTS.md` quando `AGENTS.md` está disponível.
 
-Factos do repositório que podem alterar o output:
-- versão de PHP em `composer.json`
-- framework backend em `composer.json`
-- Laravel Nova em `composer.json`
-- Filament em `composer.json`
-- Vue em `package.json`
-- Quasar em `package.json`
-- PrimeVue em `package.json`
-- Pest em `composer.json`
-- Playwright em `package.json`
-- RTK disponível via `command -v rtk`
-- plugin superpowers via `~/.claude/plugins/installed_plugins.json`
-- plugin context-mode via `~/.claude/plugins/installed_plugins.json`
-- plugin i-have-adhd via `~/.claude/plugins/installed_plugins.json`
+Códigos de saída: `0` quando tudo correu bem; `1` quando o `init` salta um nome, quando o `status` mostra algo diferente de `linked` ou quando a operação é recusada; `2` em caso de uso errado, sem alterar nada.
 
-As instruções RTK só entram quando:
-- o RTK está disponível naquele ambiente
-- a config global tem RTK ativo
+Motivos possíveis de `skipped`: `tracked by Git`, `already exists`, `links to <destino>`, `exists in <worktree>`, `re-included by <ficheiro>:<linha>`, `not a regular file in the vault`, `run init in the main worktree first`.
 
-As instruções superpowers, context-mode e i-have-adhd só entram quando:
-- o plugin respetivo é detetado no momento do `ai-vault init`
-- a config global tem o toggle correspondente ativo
+## Onde ficam os ficheiros
 
-O output gerado pode incluir uma secção curta `Stack Snapshot` (quando detetável), derivada dos manifests do repositório.
-Mantém-se factual e leve, e serve para orientar a seleção on-demand de learnings por stack.
+Por omissão, os cofres ficam em `~/.ai-shadow-vault-data/<slug>-<hash>`. Cada repositório tem uma pasta derivada do caminho do repositório, pelo que todas as worktrees partilham os mesmos ficheiros.
 
-Exemplo:
+Para definir outra base (global ou por repositório), configure `ai-vault.path`. Tem de ser um caminho absoluto para uma pasta que já exista.
 
-```md
-## Stack Snapshot
-
-Short, factual context derived from repository manifests.
-
-### Backend
-
-- PHP ^8.4
-- Laravel ^12.0
-- Filament ^4.0
-
-### Frontend / UI
-
-- Vue ^3.5
-- PrimeVue ^4.3
-
-### Testing
-
-- Pest ^3.8
+```sh
+git config --global ai-vault.path "/caminho/para/cofre"
 ```
 
-## Estratégia de Git
+## Novas worktrees
 
-O AI Shadow Vault gere apenas `.git/info/exclude`.
+Para ligar automaticamente novas worktrees, guarde este hook em `.git/hooks/post-checkout`, no checkout principal, e dê-lhe permissão de execução (`chmod +x`):
 
-Exemplo do bloco gerido:
-
-```text
-# >>> ai-shadow-vault >>>
-/.ai/
-/CLAUDE.md
-/AGENTS.md
-/GEMINI.md
-# <<< ai-shadow-vault <<<
+```sh
+#!/bin/sh
+# The previous HEAD is all zeros only for a new worktree or clone.
+case "$1" in *[!0]*) exit 0 ;; esac
+command -v ai-vault >/dev/null 2>&1 && ai-vault init
+exit 0
 ```
 
-O bloco é gerado a partir dos adapters ativos.
+## Quando não precisa dele
 
-`.gitignore` nunca é modificado.
+- **Só Claude Code**: use `CLAUDE.local.md` e mantenha-o fora do Git. Para partilhar as mesmas instruções entre worktrees, importe um ficheiro da sua pasta pessoal com `@`. A memória automática já é partilhada. Ver [memória do Claude Code](https://code.claude.com/docs/en/memory).
+- **Gerar configurações para muitos assistentes**: o [Ruler](https://github.com/intellectronica/ruler) gera ficheiros para vários agentes a partir de uma única origem em `.ruler/` e pode escrever exclusões em `.git/info/exclude`.
+- **Apenas exclusões locais no Git**: o [git-layer](https://github.com/aungsiminhtet/git-layer) gere `.git/info/exclude` para ficheiros pessoais de IA sem tocar no `.gitignore`.
 
-## Migração e Reparação
+## Limites
 
-Para `.ai/docs` e `.ai/plans`:
-- diretórios reais são tratados como conteúdo do utilizador
-- a migração pede confirmação
-- conflitos de ficheiros são preservados com:
+- O Git partilha o `.git/info/exclude` entre todas as worktrees. Uma regra gerida pode esconder um ficheiro não versionado com o mesmo nome, criado mais tarde noutra worktree.
+- Se uma worktree ligada for apagada sem correr `ai-vault unlink`, a sua regra pode ficar no `.git/info/exclude` e nenhum comando a retira. Apague à mão as linhas entre os marcadores `ai-shadow-vault`, incluindo os marcadores.
+- Se o diretório Git da worktree principal foi movido para outra pasta e continua a chamar-se `.git`, o Git não indica onde está essa worktree principal. A ferramenta não consegue proteger os ficheiros aí quando corre a partir de uma worktree ligada.
+- Mover ou renomear o repositório altera o caminho de identidade e, por isso, a pasta do cofre. Para manter os ficheiros, apague os links antigos, renomeie a pasta antiga do cofre para o caminho mostrado por `ai-vault status` e corra `ai-vault init`.
+- Apenas macOS e Linux (sem suporte para Windows).
+- Não sincroniza nem cifra o cofre.
 
-```text
-name.migrated-YYYYMMDD-HHMMSS.ext
+## Atualizar da versão 6
+
+A versão 7 é um único executável Bash focado em ligar ficheiros. Saíram da versão 6: o assistente interativo `install`, a configuração em JSON (`config.json`), a deteção de stack/plugins, os modelos de instruções por stack e plugin e a gestão de `.ai/docs` e `.ai/plans`.
+
+O que continua a funcionar: cofres da versão 6 de clones normais na base por omissão, ficheiros já existentes no cofre (nunca são alterados) e linhas legadas `/.ai/` ou `/docs/superpowers/` dentro do bloco gerido. Se usava outra base na versão 6, configure-a com:
+
+```sh
+git config --global ai-vault.path "<vault_base_path>"
 ```
 
-Para ficheiros de adapter na raiz do projeto:
-- symlink em falta: criar
-- symlink correto: no-op
-- symlink errado: propor reparação
-- ficheiro real: mostrar diff e pedir confirmação antes de substituir
+Aviso: a versão 6 tinha um defeito ao reescrever `.git/info/exclude` que podia apagar regras locais preexistentes. Verifique o `.git/info/exclude` nos repositórios onde usou a versão 6.
 
-Se mais tarde desativares um adapter na config, o `ai-vault init` deteta o symlink antigo, mostra a remoção e atualiza o `.git/info/exclude`.
+## Testes
 
-## Idempotência
+Para rodar os testes:
 
-Execuções repetidas de `ai-vault init` não devem gerar alterações quando o projeto já está no estado correto.
-
-Isso inclui:
-- sem symlinks duplicados
-- sem entradas duplicadas no exclude
-- sem reescritas desnecessárias
-- sem repetir migrações
-
-## Vault em Pastas Sincronizadas
-
-O caminho base do vault pode viver em:
-- Google Drive
-- Dropbox
-- outra pasta sincronizada
-- qualquer diretório local que escolhas
-
-Essa decisão é configuração da máquina, não do projeto.
-
-## Homebrew e Packaging
-
-O repositório inclui:
-- entrypoints públicos finos em `bin/`
-- lógica runtime em `libexec/ai-vault/`
-- fórmula Homebrew em `Formula/ai-vault.rb`
-- helper de release em `release/build-homebrew-tarball.sh`
-
-A experiência pretendida para o utilizador é:
-
-```bash
-brew install ai-vault
-ai-vault
+```sh
+bash tests/run.sh
 ```
 
-## Filosofia
+## Licença
 
-O AI Shadow Vault é estreito por decisão.
-
-É:
-- um linker
-- um gerador
-- um gestor de adapters ao nível da máquina
-
-Não é:
-- memória de projeto
-- orquestração de agentes
-- automação de workflow
-- runtime escondido
-
-Guarda o contexto. Mantém o Git limpo.
+MIT. Ver [LICENSE](LICENSE).
