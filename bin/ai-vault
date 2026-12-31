@@ -1,7 +1,399 @@
 #!/bin/bash
 
 set -euo pipefail
+# Read paths and exclude rules as bytes, including text that is not valid UTF-8.
+export LC_ALL=C
+shopt -s nullglob
 
-SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-LIBEXEC_DIR="$(cd "$SCRIPT_DIR/../libexec/ai-vault" && pwd)"
-exec "$LIBEXEC_DIR/bin/ai-vault" "$@"
+readonly VERSION='7.0.0' START='# >>> ai-shadow-vault >>>' END='# <<< ai-shadow-vault <<<'
+names=(AGENTS.md CLAUDE.md CLAUDE.local.md GEMINI.md)
+command=${1-help}
+if (( $# )); then shift; fi
+
+die() { printf 'ai-vault: %s\n' "$*" >&2; exit 1; }
+usage_error() { printf 'ai-vault: %s\n' "$*" >&2; exit 2; }
+exists() { [[ -e $1 || -L $1 ]]; }
+has_line() { [[ $'\n'$1$'\n' == *$'\n'"$2"$'\n'* ]]; }
+physical() { (unset CDPATH; cd -P -- "$1" && pwd -P); }
+
+if [[ $command != init ]] && (( $# )); then usage_error "unexpected argument: $1"; fi
+case $command in
+    help|-h|--help)
+        printf '%s\n' 'Usage: ai-vault <command>' \
+            '  init [NAME...]   Link this worktree to the vault' \
+            '  status           Show what is linked' \
+            '  unlink           Remove the links from this worktree' \
+            '  help             Show this help' \
+            '  version          Show the version'
+        exit 0 ;;
+    version|--version) printf 'ai-vault %s\n' "$VERSION"; exit 0 ;;
+    install) printf '%s\n' 'No setup is needed. Run ai-vault init in your repository.'; exit 0 ;;
+    update) printf '%s\n' 'Run brew upgrade ai-vault if installed with Homebrew.'; exit 0 ;;
+    init|status|unlink) ;;
+    *) usage_error "unknown command: $command" ;;
+esac
+selected=
+for name in "$@"; do
+    case $name in AGENTS.md|CLAUDE.md|CLAUDE.local.md|GEMINI.md) ;;
+        *) usage_error "unsupported name: $name" ;; esac
+    selected+="$name"$'\n'
+done
+
+read_git_config() {
+    local key=$1 code
+    shift
+    if config_value=$(git "$@" --get "$key"); then return 0; else code=$?; fi
+    (( code == 1 )) || die "cannot read Git configuration: $key"
+    return 1
+}
+
+find_main_worktree() {
+    local listed=${1#worktree } path
+    [[ $bare != true ]] || return 0
+    if [[ $git_dir == "$common" ]]; then
+        main_worktree=$root
+    elif read_git_config core.worktree --git-dir="$common" config --type=path; then
+        path=$config_value
+        [[ -n $path ]] || return 0
+        [[ $path == /* ]] || path=$common/$path
+        [[ -d $path ]] || return 0
+        main_worktree=$(physical "$path") || die "cannot access worktree: $path"
+    elif [[ $listed == /* && -d $listed ]]; then
+        path=$(physical "$listed") || die "cannot access worktree: $listed"
+        if [[ $path != "$common" ]]; then main_worktree=$path; fi
+    fi
+}
+
+resolve_repo() {
+    local variables variable listing line path
+    variables=$(git rev-parse --local-env-vars) || die 'cannot read Git environment'
+    while IFS= read -r variable; do unset "$variable"; done <<< "$variables"
+    root=$(git rev-parse --show-toplevel 2>/dev/null) || die 'not inside a Git working tree'
+    root=$(physical "$root") || die 'not inside a Git working tree'
+    common=$(git -C "$root" rev-parse --path-format=absolute --git-common-dir) || die 'cannot find the common Git directory'
+    common=$(physical "$common") || die 'cannot find the common Git directory'
+    git_dir=$(git -C "$root" rev-parse --absolute-git-dir) || die 'cannot find the worktree Git directory'
+    git_dir=$(physical "$git_dir") || die 'cannot find the worktree Git directory'
+    bare=false
+    if read_git_config core.bare --git-dir="$common" config --bool; then bare=$config_value; fi
+    listing=$(git -C "$root" -c core.quotePath=false worktree list --porcelain) || die 'cannot list Git worktrees'
+    worktrees=("$root")
+    main_worktree=
+    find_main_worktree "${listing%%$'\n'*}"
+    if [[ -n $main_worktree && $main_worktree != "$root" ]]; then worktrees+=("$main_worktree"); fi
+    while IFS= read -r line; do
+        [[ $line == 'worktree '* ]] || continue
+        path=${line#worktree }
+        [[ $path == /* ]] || die "unsupported worktree path: $path"
+        [[ -d $path ]] || continue
+        path=$(physical "$path") || die "cannot access worktree: $path"
+        if [[ $path != "$root" ]]; then worktrees+=("$path"); fi
+    done <<< "${listing#*$'\n'}"
+}
+
+vault_path() {
+    local slug hash
+    slug=$(printf '%s' "${1##*/}" | tr '[:upper:]' '[:lower:]' | sed -E 's/[^a-z0-9]+/-/g; s/^-//; s/-$//') || return 1
+    if command -v shasum >/dev/null 2>&1; then
+        hash=$(printf '%s' "$1" | shasum) || return 1
+    elif command -v sha1sum >/dev/null 2>&1; then
+        hash=$(printf '%s' "$1" | sha1sum) || return 1
+    else
+        hash=$(printf '%s' "$1" | openssl sha1) || return 1
+        hash=${hash##* }
+    fi
+    printf '%s/%s-%s\n' "${base%/}" "${slug:-repo}" "${hash:0:8}"
+}
+
+find_vault() {
+    local exact=$1 entry match=''
+    if exists "$exact"; then printf '%s\n' "$exact"; return; fi
+    for entry in "${base%/}"/*-"${exact##*-}"; do
+        [[ -d $entry ]] || continue
+        [[ -z $match ]] || die "multiple vaults match: $exact"
+        match=$entry
+    done
+    printf '%s\n' "${match:-$exact}"
+}
+
+resolve_vault() {
+    local config identity old_identity exact old parent path
+    if read_git_config ai-vault.path -C "$root" config --type=path; then
+        base=$config_value
+        [[ $base == /* ]] || die "vault base must be an absolute path: $base"
+        [[ -d $base ]] || die "vault base does not exist: $base"
+    else
+        base=$HOME/.ai-shadow-vault-data
+        config=${XDG_CONFIG_HOME:-$HOME/.config}/ai-shadow-vault/config.json
+        if exists "$config" && ! { [[ -f $config ]] && EXPECTED="  \"vault_base_path\": \"$base\"" awk '
+            $0 == ENVIRON["EXPECTED"] || $0 == ENVIRON["EXPECTED"] "," { found = 1 }
+            { count += gsub(/"vault_base_path"/, "") }
+            END { exit !(found && count == 1) }
+        ' "$config"; }; then
+            die 'set your version 6 vault path with: git config --global ai-vault.path "<vault_base_path>"'
+        fi
+    fi
+    while [[ $base == */ && $base != / ]]; do base=${base%/}; done
+    identity=$common
+    old_identity=$(dirname "$common")
+    if [[ ${common##*/} == .git && $bare != true ]]; then identity=$old_identity; fi
+    exact=$(vault_path "$identity") || die 'cannot calculate the vault identity'
+    vault=$(find_vault "$exact") || exit 1
+    if ! exists "$vault" && [[ $identity != "$old_identity" ]]; then
+        old=$(vault_path "$old_identity") || die 'cannot calculate the version 6 vault identity'
+        old=$(find_vault "$old") || exit 1
+        if exists "$old"; then die "version 6 vault: $old; copy it to $vault or create the new directory"; fi
+    fi
+    if [[ -d $vault ]]; then
+        vault_physical=$(physical "$vault") || die "cannot access vault: $vault"
+    elif exists "$vault"; then
+        die "vault is not a directory: $vault"
+    else
+        if [[ -d $base ]]; then parent=$(physical "$base") || die "cannot access vault base: $base"
+        else
+            ! exists "$base" || die "vault base is not a directory: $base"
+            parent=$(physical "${base%/*}") || die "cannot access parent of vault base: $base"
+            parent=${parent%/}/${base##*/}
+        fi
+        vault_physical=${parent%/}/${vault##*/}
+    fi
+    for path in "$common" "${worktrees[@]}"; do
+        [[ $vault_physical != "$path" && $vault_physical != "${path%/}/"* ]] || die "vault must be outside Git worktrees and metadata: $vault"
+    done
+}
+
+lock_owned=0
+temporary=
+# The EXIT trap is the only caller.
+# shellcheck disable=SC2317,SC2329
+cleanup() {
+    if [[ -n $temporary ]]; then rm -f -- "$temporary"; fi
+    if (( lock_owned )); then rmdir -- "$lock"; fi
+}
+
+acquire_lock() {
+    local deadline=$((SECONDS + 10))
+    while ! mkdir -- "$lock" 2>/dev/null; do  # The lock can disappear after mkdir fails.
+        [[ -w $common && ! -L $lock && ! -f $lock ]] || die "cannot create lock: $lock"
+        (( SECONDS < deadline )) || die "lock is busy: $lock (remove this directory only if no other run is active)"
+        sleep 0.1
+    done
+    lock_owned=1
+}
+
+damaged() { die "damaged ai-shadow-vault block in $exclude"; }
+
+read_exclude() {
+    local section=before line newline
+    before='' managed='' after='' closing=''
+    if [[ ! -f $exclude ]]; then return 0; fi
+    if IFS= read -r -d '' line < "$exclude"; then damaged; fi
+    while :; do
+        newline=$'\n'
+        if ! IFS= read -r line; then
+            [[ -n $line ]] || break
+            newline=
+        fi
+        case $line in
+            "$START") [[ $section == before ]] || damaged; section=managed ;;
+            "$END") [[ $section == managed ]] || damaged; section=after; closing=$line$newline ;;
+            *) case $section in
+                before) before+="$line$newline" ;;
+                managed) managed+="$line$newline" ;;
+                after) after+="$line$newline" ;;
+            esac ;;
+        esac
+    done < "$exclude"
+    [[ $section != managed ]] || damaged
+}
+
+write_exclude() {
+    [[ $managed != "$original_managed" ]] || return 0
+    mkdir -p -- "${exclude%/*}" || die 'cannot create Git info directory'
+    temporary=$(mktemp "${exclude%/*}/.ai-vault-exclude.XXXXXX") || die 'cannot create temporary exclude'
+    if [[ -f $exclude ]]; then cp -p -- "$exclude" "$temporary" || die "cannot copy $exclude"; fi
+    if [[ -n $managed ]]; then
+        if [[ -z $closing && -n $before && $before != *$'\n' ]]; then before+=$'\n'; fi
+        printf '%s%s\n%s%s%s' "$before" "$START" "$managed" "${closing:-$END$'\n'}" "$after" > "$temporary" || die "cannot write $exclude"
+    else
+        printf '%s%s' "$before" "$after" > "$temporary" || die "cannot write $exclude"
+    fi
+    mv -f -- "$temporary" "$exclude" || die "cannot replace $exclude"
+    temporary=
+    original_managed=$managed
+}
+
+remove_rule() {
+    local rule=$'\n'"/$1"$'\n'
+    while has_line "$managed" "/$1"; do
+        managed=$'\n'$managed
+        managed=${managed/"$rule"/$'\n'}
+        managed=${managed#$'\n'}
+    done
+}
+
+tracked() {
+    local listing
+    local -a location=(-C "$1")
+    if [[ $1 == "$main_worktree" ]]; then location+=(--git-dir="$common"); fi
+    listing=$(git "${location[@]}" ls-files -- "$2") || die "cannot read Git index in $1"
+    [[ -n $listing ]]
+}
+
+owns_link() {
+    local target parent
+    [[ -L $1 ]] || return 1
+    target=$(readlink "$1") || return 1
+    [[ $target == /* ]] || target=${1%/*}/$target
+    [[ ${target##*/} == "$2" ]] || return 1
+    [[ ${target%/*} == "$vault" ]] && return 0
+    parent=$(physical "${target%/*}" 2>/dev/null) || return 1
+    [[ $parent == "$vault_physical" ]]
+}
+
+classify() {
+    local name=$1 path=$root/$1 detail source line other
+    reason=
+    if tracked "$root" "$name"; then reason='tracked by Git'
+    elif [[ -L $path ]] && ! owns_link "$path" "$name"; then reason="links to $(readlink "$path")"
+    elif [[ -e $path && ! -L $path ]]; then reason='already exists'
+    elif exists "$vault/$name" && [[ ! -f $vault/$name ]]; then reason='not a regular file in the vault'
+    elif [[ $command == init ]]; then
+        if detail=$(git -C "$root" -c core.quotePath=false check-ignore -v --no-index -- "$name"); then
+            if [[ ${detail%%$'\t'*} =~ ^(.+):([0-9]+):! ]]; then
+                source=${BASH_REMATCH[1]} line=${BASH_REMATCH[2]}
+                case $source in .gitignore|.git/info/exclude|"$exclude") reason="re-included by $source:$line";; esac
+            fi
+        elif [[ $? != 1 ]]; then die "cannot check Git exclusions for $name"; fi
+        if [[ -z $reason ]] && ! has_line "$managed" "/$name"; then
+            for other in "${worktrees[@]}"; do
+                if [[ $other != "$root" ]] && exists "$other/$name" && ! tracked "$other" "$name" && ! owns_link "$other/$name" "$name"; then
+                    reason="exists in $other"
+                    return
+                fi
+            done
+            if [[ $bare != true && -z $main_worktree ]]; then reason='run init in the main worktree first'; fi
+        fi
+    fi
+}
+
+create_adapter() {
+    local name=$1
+    if exists "$vault/$name"; then return 0; fi
+    if [[ $name == CLAUDE.md || $name == GEMINI.md ]] && [[ -f $vault/AGENTS.md ]]; then
+        ln -s AGENTS.md "$vault/$name" || die "cannot create $vault/$name"
+    else
+        (umask 077; set -C; printf '%s\n' '# Private instructions' '' \
+            'Write here what your coding assistants should know about this repository.' \
+            'This file lives outside the repository and is shared by all its worktrees.' > "$vault/$name") || die "cannot create $vault/$name"
+    fi
+}
+
+print_state() {
+    printf '%-8s %s' "$1" "$2"
+    if [[ -n ${3:-} ]]; then printf ' (%s)' "$3"; fi
+    printf '\n'
+}
+
+init() {
+    local index name eligible='' added='' failed=0
+    local -a reasons
+    for index in "${!names[@]}"; do
+        name=${names[index]}
+        has_line "$selected" "$name" || continue
+        classify "$name"
+        reasons[index]=$reason
+        if [[ -z $reason ]]; then eligible+="$name"$'\n'; fi
+    done
+    if [[ -n $eligible ]]; then
+        (umask 077; mkdir -p -- "$vault") || die "cannot create vault: $vault"
+        for name in "${names[@]}"; do
+            has_line "$eligible" "$name" || continue
+            create_adapter "$name"
+            if ! has_line "$managed" "/$name"; then
+                managed+="/$name"$'\n'
+                added+="$name"$'\n'
+            fi
+        done
+        write_exclude
+    fi
+    printf 'vault: %s\n' "$vault"
+    for index in "${!names[@]}"; do
+        name=${names[index]}
+        has_line "$selected" "$name" || continue
+        reason=${reasons[index]}
+        if [[ -n $reason ]]; then
+            print_state skipped "$name" "$reason"
+            if [[ $reason == 'already exists' || $reason == 'links to '* ]] && has_line "$managed" "/$name"; then
+                printf 'ai-vault: warning: the managed exclude can hide %s\n' "$name" >&2
+            fi
+            failed=1
+        elif git -C "$root" check-ignore -q -- "$name" && { owns_link "$root/$name" "$name" || ln -s "$vault/$name" "$root/"; }; then
+            print_state linked "$name"
+        else
+            if has_line "$added" "$name"; then remove_rule "$name"; write_exclude; fi
+            printf 'ai-vault: could not safely link %s\n' "$name" >&2
+            print_state skipped "$name"
+            failed=1
+        fi
+    done
+    if (( failed )); then printf '%s\n' 'ai-vault: Move existing instructions to the vault or try ai-vault init CLAUDE.local.md.' >&2; fi
+    return "$failed"
+}
+
+status() {
+    local name failed=0
+    printf 'vault: %s\n' "$vault"
+    if [[ -z $selected ]]; then printf '%s\n' 'not linked'; return 1; fi
+    for name in "${names[@]}"; do
+        has_line "$selected" "$name" || continue
+        classify "$name"
+        if [[ -n $reason ]]; then print_state skipped "$name" "$reason"
+        elif [[ ! -L $root/$name || ! -f $vault/$name ]]; then print_state missing "$name"
+        elif git -C "$root" check-ignore -q -- "$name"; then print_state linked "$name"; continue
+        else print_state visible "$name"; fi
+        failed=1
+    done
+    return "$failed"
+}
+
+unlink() {
+    local name other removed=''
+    for name in "${names[@]}"; do
+        if ! owns_link "$root/$name" "$name" || tracked "$root" "$name"; then continue; fi
+        rm -- "$root/$name" || die "cannot unlink $name"
+        removed+="$name"$'\n'
+        [[ $bare == true || -n $main_worktree ]] || continue
+        for other in "${worktrees[@]}"; do
+            [[ ! -L $other/$name ]] || continue 2
+        done
+        remove_rule "$name"
+    done
+    if [[ -z $removed ]]; then printf '%s\n' 'nothing to unlink'; return; fi
+    write_exclude
+    while IFS= read -r name; do printf 'removed  %s\n' "$name"; done <<< "${removed%$'\n'}"
+    printf 'vault: %s\n' "$vault"
+}
+
+# Bash parses the full function before any repository writes, so a rewrite cannot interrupt its reads mid-operation.
+main() {
+    resolve_repo
+    lock=$common/ai-vault.lock
+    exclude=$common/info/exclude
+    trap cleanup EXIT
+    trap 'exit 1' HUP INT TERM
+    if [[ $command != status ]]; then acquire_lock; fi
+    if [[ -L ${exclude%/*} ]] || { exists "${exclude%/*}" && [[ ! -d ${exclude%/*} ]]; }; then die "Git info must be a directory: ${exclude%/*}"; fi
+    if [[ -L $exclude ]] || { exists "$exclude" && [[ ! -f $exclude ]]; }; then die "Git exclude must be a regular file: $exclude"; fi
+    read_exclude
+    original_managed=$managed
+    resolve_vault
+    if [[ -z $selected && $command != unlink ]]; then
+        for name in "${names[@]}"; do
+            if has_line "$managed" "/$name" || owns_link "$root/$name" "$name"; then selected+="$name"$'\n'; fi
+        done
+        if [[ -z $selected && $command == init ]]; then selected=$'AGENTS.md\nCLAUDE.md\nGEMINI.md'; fi
+    fi
+    case $command in init) init ;; status) status ;; unlink) unlink ;; esac
+}
+main; exit
